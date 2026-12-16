@@ -531,6 +531,7 @@ void tport_tls_free(tls_t *tls)
 
   if (tls->con != NULL) {
     do {
+      ERR_clear_error();	/* see tls_read() */
       ret = SSL_shutdown(tls->con);
       if (ret == -1) {
         /* The return value -1 means that the connection wasn't actually established */
@@ -902,6 +903,9 @@ ssize_t tls_read(tls_t *tls)
 
   tls->read_events = SU_WAIT_IN;
 
+  /* SSL_get_error() reads the thread's error queue: an error left there by an earlier call on
+   * this thread, on any connection, would turn "no data yet" into a fatal error. */
+  ERR_clear_error();
   ret = SSL_read(tls->con, tls->read_buffer, tls_buffer_size);
   if (ret <= 0)
     return tls_error(tls, ret, "tls_read: SSL_read", NULL, 0);
@@ -986,6 +990,7 @@ ssize_t tls_write(tls_t *tls, void *buf, size_t size)
 
   tls->write_events = 0;
 
+  ERR_clear_error();	/* see tls_read() */
   ret = SSL_write(tls->con, buf, size);
   if (ret <= 0)
     return tls_error(tls, ret, "tls_write: SSL_write", buf, size);
@@ -1085,6 +1090,7 @@ int tls_connect(su_root_magic_t *magic, su_wait_t *w, tport_t *self)
   if (self->tp_is_connected == 0) {
     int ret, status;
 
+    ERR_clear_error();	/* see tls_read() */
     ret = self->tp_accepted ? SSL_accept(tls->con) : SSL_connect(tls->con);
     status = SSL_get_error(tls->con, ret);
 

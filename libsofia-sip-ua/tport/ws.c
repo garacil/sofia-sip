@@ -366,7 +366,10 @@ ssize_t ws_raw_read(wsh_t *wsh, void *data, size_t bytes, int block)
 
 	if (wsh->ssl) {
 		do {
-			//ERR_clear_error();
+			/* OpenSSL reads the thread's error queue in SSL_get_error(): an error left there by any
+			 * earlier call on this thread, on any connection, turns "no data yet" (WANT_READ) into a
+			 * fatal error, and this connection is closed. Clear it before every call. */
+			ERR_clear_error();
 			r = SSL_read(wsh->ssl, data, bytes);
 
 			if (r <= 0) {
@@ -516,7 +519,7 @@ ssize_t ws_raw_write(wsh_t *wsh, void *data, size_t bytes)
 			void *buf = (void *)((unsigned char *)data + wrote);
 			int size = bytes - wrote;
 
-			//ERR_clear_error();
+			ERR_clear_error();	/* see ws_raw_read() */
 			r = SSL_write(wsh->ssl, buf, size);
 
 			if (r == 0) {
@@ -654,6 +657,7 @@ int establish_logical_layer(wsh_t *wsh)
 		}
 
 		do {
+			ERR_clear_error();	/* see ws_raw_read() */
 			code = SSL_accept(wsh->ssl);
 
 			if (code == 1) {
@@ -845,17 +849,20 @@ ssize_t ws_close(wsh_t *wsh, int16_t reason)
 
 		/* peer closes the connection */
 		if (SSL_get_shutdown(wsh->ssl) & SSL_RECEIVED_SHUTDOWN) {
+			ERR_clear_error();
 			SSL_shutdown(wsh->ssl);
 			goto ssl_finish_it;
 		}
 
 		/* us closes the connection. We do bidirection shutdown handshake */
 		for(;;) {
+			ERR_clear_error();	/* see ws_raw_read() */
 			code = SSL_shutdown(wsh->ssl);
 			ssl_error = SSL_get_error(wsh->ssl, code);
 			if (code <= 0 && ssl_error == SSL_ERROR_WANT_READ) {
 				/* need to make sure there are no more data to read */
 				for(;;) {
+					ERR_clear_error();
 					if ((rcode = SSL_read(wsh->ssl, wsh->buffer, 9)) <= 0) {
 						ssl_error = SSL_get_error(wsh->ssl, rcode);
 						if (ssl_error == SSL_ERROR_ZERO_RETURN) {
@@ -885,6 +892,9 @@ ssize_t ws_close(wsh_t *wsh, int16_t reason)
 		}
 
 ssl_finish_it:
+		/* A shutdown with a peer that is gone fails and leaves its error in the queue: do not
+		 * leave it to the next call on this thread (see ws_raw_read()). */
+		ERR_clear_error();
 		SSL_free(wsh->ssl);
 		wsh->ssl = NULL;
 	}

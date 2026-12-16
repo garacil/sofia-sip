@@ -257,6 +257,11 @@ int tport_recv_stream_ws(tport_t *self)
   /* Mark buffer as used */
   msg_recv_commit(msg, N, 0);
 
+  /* More frames may already sit decrypted in the TLS layer (several frames in one
+   * TLS record). The socket will not signal them, so ask to be called again now. */
+  if (ws_pending(&wstp->ws) > 0)
+    return 2;
+
   return 1;
 }
 

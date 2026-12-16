@@ -790,6 +790,21 @@ void ws_destroy(wsh_t *wsh)
 
 }
 
+/** Bytes already received and decrypted that the next read returns at once.
+ *
+ * OpenSSL takes a whole TLS record from the socket. When the record holds more than
+ * the frame just read, the rest waits inside the TLS layer, and the socket does not
+ * signal it as readable again. The caller reads again while this is not zero.
+ */
+int ws_pending(wsh_t *wsh)
+{
+	if (wsh && wsh->ssl && !wsh->down) {
+		return SSL_pending(wsh->ssl);
+	}
+
+	return 0;
+}
+
 ssize_t ws_close(wsh_t *wsh, int16_t reason)
 {
 
@@ -933,7 +948,11 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 		return ws_close(wsh, WS_NONE);
 	}
 
-	if ((wsh->datalen = ws_raw_read(wsh, wsh->buffer, 9, wsh->block)) < 0) {
+	/* Read only the 2 fixed bytes of the frame header here; the extended length and the
+	 * masking key are read below, each by its exact size. Reading more could take bytes
+	 * of the next frame when a short frame (a control frame of 0-2 bytes of payload is
+	 * 6-8 bytes long when masked) shares a TLS record or a TCP segment with it. */
+	if ((wsh->datalen = ws_raw_read(wsh, wsh->buffer, need, wsh->block)) < 0) {
 		if (wsh->datalen == -2) {
 			return -2;
 		}
@@ -941,8 +960,8 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 	}
 
 	if (wsh->datalen < need) {
-		ssize_t bytes = ws_raw_read(wsh, wsh->buffer + wsh->datalen, 9 - wsh->datalen, WS_BLOCK);
-		
+		ssize_t bytes = ws_raw_read_blocking(wsh, wsh->buffer + wsh->datalen, need - wsh->datalen, 10);
+
 		if (bytes < 0 || (wsh->datalen += bytes) < need) {
 			/* too small - protocol err */
 			return ws_close(wsh, WS_NONE);
@@ -1085,7 +1104,8 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 			if (mask && maskp) {
 				ssize_t i;
 
-				for (i = 0; i < wsh->datalen; i++) {
+				/* the payload of this frame is body[0 .. rplen - 1] */
+				for (i = 0; i < wsh->rplen; i++) {
 					wsh->body[i] ^= maskp[i % 4];
 				}
 			}
@@ -1096,11 +1116,23 @@ ssize_t ws_read_frame(wsh_t *wsh, ws_opcode_t *oc, uint8_t **data)
 				goto again;
 			}
 
+			/* A Pong carries nothing for the caller: RFC 6455 5.5.3 allows an
+			 * unsolicited one and expects no answer. Returned as data, an empty Pong
+			 * read as 0 bytes, which the transport takes as the end of the stream. */
+			if (*oc == WSOC_PONG) {
+				goto again;
+			}
+
 			*(wsh->body+wsh->rplen) = '\0';
 			wsh->packetlen += wsh->rplen;
 			wsh->body += wsh->rplen;
 
 			if (frag) {
+				goto again;
+			}
+
+			/* An empty message is not the end of the stream either: read on. */
+			if (wsh->packetlen == 0) {
 				goto again;
 			}
 
